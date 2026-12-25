@@ -189,7 +189,7 @@ iff the test content changes, so the table can't cite a missing test or a stale 
 | The algebra holds for EVERY case, not just examples (bounded-exhaustive) | `algebra-proofs.test.ts` (bounded model checking by exhaustion) | `e1a7f987b10d` |
 | A tcp/vsock door requires a per-launch token; unauthorized peers reach no handler | `protocol.test.ts` → `tokenAuthorizer` / `RequestAuthorizer` in `protocol.ts` | `a5b4d772cf72` |
 | A per-request HMAC door rejects tampered, wrong-key, and replayed requests | `protocol.test.ts` → `hmacSigner` / `hmacAuthorizer` / `canonicalRequest` | `a5b4d772cf72` |
-| A denied request is NEVER forwarded upstream — over real unix sockets and chains | `interpose.test.ts` → `enforceAndForward` / `transportToEndpoint` in `interpose.ts` | `fe33fc419c14` |
+| A denied request is NEVER forwarded upstream — over real unix sockets and chains | `interpose.test.ts` → `enforceAndForward` in `interpose.ts` / `transportToEndpoint` in `mod.ts` | `fe33fc419c14` |
 | A signed grant is honored only if its Ed25519 signature verifies against the issuer key | `signed-grant-authorizer.test.ts` → `signedGrantAuthorizer` (`protocol.ts`) / `verifyGrantWithKeys` (`mod.ts`) | `c2b4a6c4b825` |
 
 ```sh
