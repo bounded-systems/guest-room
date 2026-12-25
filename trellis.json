@@ -23,7 +23,7 @@
         { "claim": "The algebra holds for EVERY case, not just examples (bounded-exhaustive)", "provenBy": "algebra-proofs.test.ts", "via": "(bounded model checking by exhaustion)" },
         { "claim": "A tcp/vsock door requires a per-launch token; unauthorized peers reach no handler", "provenBy": "protocol.test.ts", "via": "→ `tokenAuthorizer` / `RequestAuthorizer` in `protocol.ts`" },
         { "claim": "A per-request HMAC door rejects tampered, wrong-key, and replayed requests", "provenBy": "protocol.test.ts", "via": "→ `hmacSigner` / `hmacAuthorizer` / `canonicalRequest`" },
-        { "claim": "A denied request is NEVER forwarded upstream — over real unix sockets and chains", "provenBy": "interpose.test.ts", "via": "→ `enforceAndForward` / `transportToEndpoint` in `interpose.ts`" },
+        { "claim": "A denied request is NEVER forwarded upstream — over real unix sockets and chains", "provenBy": "interpose.test.ts", "via": "→ `enforceAndForward` in `interpose.ts` / `transportToEndpoint` in `mod.ts`" },
         { "claim": "A signed grant is honored only if its Ed25519 signature verifies against the issuer key", "provenBy": "signed-grant-authorizer.test.ts", "via": "→ `signedGrantAuthorizer` (`protocol.ts`) / `verifyGrantWithKeys` (`mod.ts`)" }
       ]
     },
