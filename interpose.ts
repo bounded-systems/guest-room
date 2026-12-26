@@ -39,8 +39,11 @@ import {
   type RequestEnvelope,
   type ResponseEnvelope,
   call,
+  decodeChunk,
   err,
+  flushPendingWrite,
   ok,
+  writeLine,
 } from "./protocol.ts";
 
 /** The context a caveat is checked against, derived from each request. The
@@ -131,6 +134,7 @@ interface InterposerConn {
 export function createInterposerHandlers<Ctx = InterposeContext>(opts: InterposerOptions<Ctx>): {
   open: (socket: DoorSocket<InterposerConn>) => void;
   data: (socket: DoorSocket<InterposerConn>, chunk: Uint8Array) => Promise<void>;
+  drain: (socket: DoorSocket<InterposerConn>) => void;
   close: (socket: DoorSocket<InterposerConn>) => void;
   error: (socket: DoorSocket<InterposerConn>, error: Error) => void;
 } {
@@ -139,7 +143,7 @@ export function createInterposerHandlers<Ctx = InterposeContext>(opts: Interpose
       socket.data = { buffer: "" };
     },
     async data(socket, chunk) {
-      socket.data.buffer += Buffer.from(chunk).toString("utf-8");
+      socket.data.buffer += decodeChunk(socket, chunk);
       const lines = socket.data.buffer.split("\n");
       socket.data.buffer = lines.pop()!;
       for (const line of lines) {
@@ -151,8 +155,11 @@ export function createInterposerHandlers<Ctx = InterposeContext>(opts: Interpose
         } catch {
           response = err("?", "PARSE_ERROR", "invalid JSON");
         }
-        socket.write(JSON.stringify(response) + "\n");
+        writeLine(socket, Buffer.from(JSON.stringify(response) + "\n", "utf-8"));
       }
+    },
+    drain(socket) {
+      flushPendingWrite(socket);
     },
     close() {},
     error(_socket, error) {

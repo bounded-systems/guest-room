@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { unlinkSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 
 import { type CaveatVerifiers, type DoorGrant, type SignedGrant, tcp, transportToEndpoint, unix, vsock } from "./mod.ts";
@@ -234,4 +235,58 @@ describe("interposer door over real unix sockets", () => {
     await expect(call(outer, "read", { x: 2 })).rejects.toThrow(/caveat not satisfied/);
     expect(seen).toEqual(["read"]); // authority only ever shrank down the chain
   });
+
+  test("a character cut across two chunks of a request is forwarded undamaged", async () => {
+    let forwarded: unknown;
+    const handlers = createInterposerHandlers({
+      upstream: "/never/dialed.sock",
+      grant: grant([]),
+      verifiers: {},
+      forward: async (_endpoint, _method, params) => { forwarded = params.name; },
+    });
+    const socket = { data: { buffer: "" }, write: (d: string | Uint8Array) => d.length };
+    const bytes = Buffer.from(`${JSON.stringify({ id: "one", method: "read", params: { name: "€" } })}\n`, "utf-8");
+    const cut = bytes.indexOf(0xe2) + 1; // after the first of the character's three bytes
+    handlers.open(socket);
+    await handlers.data(socket, bytes.subarray(0, cut));
+    await handlers.data(socket, bytes.subarray(cut));
+    expect(forwarded).toBe("€");
+  });
+
+  test("a large answer through the interposer arrives whole", async () => {
+    const big = "y".repeat(6 * 1024 * 1024); // one write() of this size exceeds any socket's send buffer
+    const upPath = sock("up-big");
+    servers.push(
+      Bun.listen({
+        unix: upPath,
+        socket: createDoorHandlers("up-big", { big: () => ({ data: big }) }, noop),
+      }),
+    );
+    const ip = interposer(upPath, ["method=big"]);
+
+    const text = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      const client = connect(ip);
+      client.pause(); // best-effort: starts the reader paused, in case the runtime honors it
+      client.on("error", reject);
+      client.on("data", (d: Buffer) => chunks.push(d));
+      client.on("connect", () => {
+        client.write(`${JSON.stringify({ id: "one", method: "big", params: {} })}\n`);
+      });
+      setTimeout(() => client.resume(), 150);
+      const poll = setInterval(() => {
+        const joined = Buffer.concat(chunks);
+        if (joined.includes(10)) {
+          clearInterval(poll);
+          client.destroy();
+          resolve(joined.toString("utf-8"));
+        }
+      }, 20);
+    });
+
+    const line = text.split("\n").find((l) => l.length > 0)!;
+    const resp = JSON.parse(line) as { id: string; ok: boolean; result?: { data: string } };
+    expect(resp.ok).toBe(true);
+    expect(resp.result?.data.length).toBe(big.length); // the whole answer, not a truncated prefix
+  }, 15_000);
 });

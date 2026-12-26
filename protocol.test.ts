@@ -11,6 +11,7 @@ import {
   ok, err, createDoorHandlers, call, DoorCallError,
   constantTimeEqual, tokenAuthorizer,
   hmacSigner, hmacAuthorizer, canonicalRequest,
+  writeLine, flushPendingWrite,
   type ResponseEnvelope, type RequestEnvelope,
 } from "./protocol.ts";
 
@@ -77,6 +78,80 @@ describe("createDoorHandlers (server side)", () => {
     expect(fs.replies()).toHaveLength(0); // nothing complete yet
     await feed(fs, line.slice(10));
     expect(fs.replies()[0]).toEqual({ id: "4", ok: true, result: { message: "hello split" } });
+  });
+
+  test("a character cut across chunks at any byte arrives undamaged", async () => {
+    const bytes = new TextEncoder().encode(JSON.stringify({ id: "5", method: "greet", params: { name: "€🙂" } }) + "\n");
+    for (let cut = 1; cut < bytes.length; cut++) {
+      const fs = fakeSocket(); handlers.open(fs.socket);
+      await handlers.data(fs.socket, bytes.subarray(0, cut));
+      await handlers.data(fs.socket, bytes.subarray(cut));
+      expect(fs.replies()[0]).toEqual({ id: "5", ok: true, result: { message: "hello €🙂" } });
+    }
+  });
+});
+
+// A stand-in socket whose write() accepts only `cap` bytes at a time — modelling
+// a kernel send buffer that fills before a large response is fully queued, the
+// way a slow reader's socket does.
+function fakeSlowSocket(cap: number) {
+  const received: Buffer[] = [];
+  const socket = {
+    data: undefined as unknown,
+    write(data: string | Uint8Array): number {
+      const buf = typeof data === "string" ? Buffer.from(data, "utf-8") : Buffer.from(data);
+      const take = Math.min(cap, buf.length);
+      received.push(buf.subarray(0, take));
+      return take;
+    },
+  };
+  return { socket: socket as never, all: () => Buffer.concat(received) };
+}
+
+describe("writeLine / flushPendingWrite (outbound backpressure)", () => {
+  test("a line bigger than one write is queued and completed by drain", () => {
+    const { socket, all } = fakeSlowSocket(10);
+    const line = Buffer.from(`${"x".repeat(37)}\n`, "utf-8");
+    writeLine(socket, line);
+    expect(all().length).toBe(10); // only what the first write() accepted
+
+    for (let i = 0; i < 10 && all().length < line.length; i++) flushPendingWrite(socket);
+    expect(all().equals(line)).toBe(true); // the whole line, nothing lost
+  });
+
+  test("a second line queued behind an unsent first is appended, never interleaved", () => {
+    const { socket, all } = fakeSlowSocket(5);
+    const first = Buffer.from("AAAAAAAAAA\n", "utf-8");
+    const second = Buffer.from("BBBBBBBBBB\n", "utf-8");
+    writeLine(socket, first);
+    writeLine(socket, second); // queues behind first's unsent remainder
+
+    for (let i = 0; i < 20 && all().length < first.length + second.length; i++) flushPendingWrite(socket);
+    expect(all().equals(Buffer.concat([first, second]))).toBe(true);
+  });
+
+  test("flushPendingWrite is a no-op once nothing is queued", () => {
+    const { socket, all } = fakeSlowSocket(100);
+    writeLine(socket, Buffer.from("short\n", "utf-8"));
+    expect(all().toString()).toBe("short\n");
+
+    flushPendingWrite(socket); // nothing queued; must not throw or duplicate
+    expect(all().toString()).toBe("short\n");
+  });
+
+  test("a write that takes nothing (0) keeps the whole line; a closed socket (-1) keeps none of it", () => {
+    let result = 0;
+    const offered: string[] = [];
+    const socket = { write: (data: string | Uint8Array) => { offered.push(Buffer.from(data as Uint8Array).toString()); return result; } };
+
+    writeLine(socket, Buffer.from("line\n", "utf-8"));
+    flushPendingWrite(socket);
+    expect(offered).toEqual(["line\n", "line\n"]); // 0: offered again, whole
+
+    result = -1;
+    flushPendingWrite(socket);
+    flushPendingWrite(socket);
+    expect(offered).toHaveLength(3); // -1: dropped, so the last flush had nothing to offer
   });
 });
 
@@ -200,6 +275,18 @@ describe("call ↔ createDoorHandlers over a real unix socket", () => {
 
     await expect(call(sockPath, "fail")).rejects.toThrow("boom");
   });
+
+  test("a request and an answer far bigger than a send buffer both arrive whole", async () => {
+    sockPath = `${tmpdir()}/gr-proto-${crypto.randomUUID()}.sock`;
+    server = Bun.listen({
+      unix: sockPath,
+      socket: createDoorHandlers("test", { echo: (p) => ({ echoed: p.value }) }, noop),
+    });
+
+    const big = "ab€".repeat(1024 * 1024); // 5 bytes each, so chunk edges fall inside characters
+    const res = await call<{ echoed: string }>(sockPath, "echo", { value: big });
+    expect(res.echoed === big).toBe(true); // compared here, so a failure does not print 6 MiB
+  }, 15_000);
 
   test("a daemon error's code survives as DoorCallError.code (per-door clients pattern-match on it)", async () => {
     sockPath = `${tmpdir()}/gr-proto-${crypto.randomUUID()}.sock`;
