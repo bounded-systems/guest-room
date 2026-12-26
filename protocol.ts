@@ -40,6 +40,7 @@ interface ClientSocket {
 interface ConnectHandlers {
   data(socket: ClientSocket, chunk: Uint8Array): void;
   open(socket: ClientSocket): void;
+  drain(socket: ClientSocket): void;
   error(socket: ClientSocket, error: Error): void;
   close(socket: ClientSocket): void;
 }
@@ -215,6 +216,60 @@ export type MethodRegistry = Record<string, MethodHandler>;
  *  unix-socket default, where the kernel already authenticated the peer). */
 export type RequestAuthorizer = (req: RequestEnvelope) => boolean;
 
+// ── Outbound write buffering ────────────────────────────────────────────────
+// Bun's socket.write() accepts only what fits in the kernel send buffer right
+// now and returns that count. writeLine keeps whatever it did not take, and
+// flushPendingWrite sends the rest from the socket's own "drain" event, so a
+// line of any size reaches the peer whole and in order. Counted in bytes, so a
+// multi-byte character may straddle two writes. Shared by everything that
+// writes a protocol line: both handler sets (see also interpose.ts) and `call`.
+
+/** The part of a socket that sending a line needs. */
+type LineSink = Pick<DoorSocket<unknown>, "write">;
+
+const pendingWrites = new WeakMap<LineSink, Buffer>();
+
+/** One write; keeps the unsent remainder. A negative count means the socket is
+ *  closed, so nothing is kept: no `drain` will come for it. */
+function send(socket: LineSink, bytes: Buffer): void {
+  const sent = socket.write(bytes);
+  if (sent >= 0 && sent < bytes.length) pendingWrites.set(socket, bytes.subarray(sent));
+}
+
+/** Write `line` to `socket`, queuing any unsent remainder — and anything still
+ *  queued from an earlier line, so lines never interleave — until the
+ *  socket's `drain` handler calls {@link flushPendingWrite}. */
+export function writeLine(socket: LineSink, line: Buffer): void {
+  const queued = pendingWrites.get(socket);
+  if (queued) pendingWrites.set(socket, Buffer.concat([queued, line]));
+  else send(socket, line);
+}
+
+/** Call from a socket's `drain` handler: resumes sending whatever
+ *  {@link writeLine} could not send in one go. */
+export function flushPendingWrite(socket: LineSink): void {
+  const queued = pendingWrites.get(socket);
+  if (!queued) return;
+  pendingWrites.delete(socket);
+  send(socket, queued);
+}
+
+// ── Inbound decoding ────────────────────────────────────────────────────────
+// A large line arrives in several chunks, cut at any byte. One streaming decoder
+// per socket holds back the first bytes of a character until the rest arrives.
+
+const decoders = new WeakMap<object, TextDecoder>();
+
+/** Decode the next chunk `socket` received, as UTF-8 text. */
+export function decodeChunk(socket: object, chunk: Uint8Array): string {
+  let decoder = decoders.get(socket);
+  if (!decoder) {
+    decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    decoders.set(socket, decoder);
+  }
+  return decoder.decode(chunk, { stream: true });
+}
+
 /**
  * Create socket handlers for a door daemon.
  *
@@ -232,6 +287,7 @@ export function createDoorHandlers<Cx extends { buffer: string }>(
 ): {
   open: (socket: DoorSocket<Cx>) => void;
   data: (socket: DoorSocket<Cx>, chunk: Uint8Array) => void;
+  drain: (socket: DoorSocket<Cx>) => void;
   close: (socket: DoorSocket<Cx>) => void;
   error: (socket: DoorSocket<Cx>, error: Error) => void;
 } {
@@ -241,15 +297,19 @@ export function createDoorHandlers<Cx extends { buffer: string }>(
     },
 
     async data(socket, chunk) {
-      socket.data.buffer += Buffer.from(chunk).toString("utf-8");
+      socket.data.buffer += decodeChunk(socket, chunk);
       const lines = socket.data.buffer.split("\n");
       socket.data.buffer = lines.pop()!; // Keep incomplete line
 
       for (const line of lines) {
         if (!line.trim()) continue;
         const response = await handleLine(line, methods, log, authorize);
-        socket.write(JSON.stringify(response) + "\n");
+        writeLine(socket, Buffer.from(JSON.stringify(response) + "\n", "utf-8"));
       }
+    },
+
+    drain(socket) {
+      flushPendingWrite(socket);
     },
 
     close(_socket) {
@@ -369,7 +429,7 @@ export async function call<T = unknown>(
     let settled = false;
     const handlers: ConnectHandlers = {
       data(socket, chunk) {
-        buffer += Buffer.from(chunk).toString("utf-8");
+        buffer += decodeChunk(socket, chunk);
         const idx = buffer.indexOf("\n");
         if (idx !== -1 && !settled) {
           settled = true;
@@ -388,7 +448,10 @@ export async function call<T = unknown>(
         }
       },
       open(socket) {
-        socket.write(JSON.stringify(req) + "\n");
+        writeLine(socket, Buffer.from(JSON.stringify(req) + "\n", "utf-8"));
+      },
+      drain(socket) {
+        flushPendingWrite(socket);
       },
       error(_socket, error) {
         if (!settled) {
