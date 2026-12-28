@@ -14,7 +14,7 @@
  * so this module stays guest-agnostic (no product paths like ~/.foo-box).
  */
 
-import { mkdirSync, unlinkSync } from "node:fs";
+import { lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import process from "node:process";
 
 /** Environment variables (a map of names to values or undefined). */
@@ -49,15 +49,18 @@ export function defaultSocketPath(
 }
 
 /**
- * Prepare a unix socket path for listening: unlink any stale socket file.
+ * Prepare a unix socket path for listening: unlink any stale socket.
  * Returns the path for use in `listen({ unix: ... })`.
+ *
+ * @throws if the path holds anything but a socket; that file is left alone.
  */
 export function prepareSocket(path: string): string {
-  try {
-    unlinkSync(path);
-  } catch {
-    // File doesn't exist — fine
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  if (!existing) return path;
+  if (!existing.isSocket()) {
+    throw new Error(`${path} exists and is not a socket; not removing it`);
   }
+  unlinkSync(path);
   return path;
 }
 
