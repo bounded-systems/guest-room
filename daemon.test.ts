@@ -6,7 +6,7 @@
  */
 import { describe, test, expect } from "bun:test";
 import { tmpdir } from "node:os";
-import { existsSync, writeFileSync, rmSync, mkdtempSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, rmSync, mkdtempSync } from "node:fs";
 import {
   defaultSocketPath, prepareSocket, parseArgs, createLogger,
   type Env,
@@ -65,12 +65,24 @@ describe("createLogger", () => {
 });
 
 describe("prepareSocket", () => {
-  test("unlinks a stale socket file and returns the path", () => {
+  test("unlinks a stale socket and returns the path", async () => {
+    // A killed listener leaves its socket behind; a clean stop would remove it.
     const path = `${tmpdir()}/gr-stale-${crypto.randomUUID()}.sock`;
-    writeFileSync(path, "");
+    const code = `Bun.listen({ unix: process.argv[1], socket: { data() {} } }); console.log("up");`;
+    const child = Bun.spawn([process.execPath, "-e", code, path], { stdout: "pipe" });
+    await child.stdout.getReader().read();
+    child.kill("SIGKILL");
+    await child.exited;
     expect(existsSync(path)).toBe(true);
     expect(prepareSocket(path)).toBe(path);
     expect(existsSync(path)).toBe(false);
+  });
+  test("refuses an ordinary file and leaves it as it was", () => {
+    const path = `${tmpdir()}/gr-file-${crypto.randomUUID()}`;
+    writeFileSync(path, "keep me");
+    expect(() => prepareSocket(path)).toThrow("not a socket");
+    expect(readFileSync(path, "utf-8")).toBe("keep me");
+    rmSync(path);
   });
   test("is a no-op when nothing is there", () => {
     const path = `${tmpdir()}/gr-absent-${crypto.randomUUID()}.sock`;
